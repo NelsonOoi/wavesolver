@@ -252,6 +252,69 @@ class SlabFDFD:
         ez = ycols(eps[h:-h]).reshape(nx - 1, m, nyN, m).mean(axis=(1, 3))
         return ex, ey_, ez
 
+    def eps_maps_tensor(self, fine_half, m: int, delta: float = 1e-3):
+        """
+        Anisotropic subpixel smoothing (Farjadpour et al., Opt. Lett. 31, 2972 (2006); Kottke et al., PRE 77, 036611 (2008)): over the cell around each in-plane edge, with n the cell's mean fill gradient (the interface
+        normal), ε̃ = P ε_h + (1 − P) ε_a, P = n nᵀ, ε_a the arithmetic and ε_h the harmonic mean over the cell. Second order at interfaces of any angle, where `eps_maps` (harmonic along the edge, arithmetic across) is
+        first order unless the interface is along x or y. Returns (ε_xx at the x-edges (nx, nyN), ε_yy at the y-edges (nx−1, ny), ε_z (nx−1, nyN), ε_xy at the x-edges, ε_xy at the y-edges); the last two go to set_eps
+        as `oxy`. P = g gᵀ/(|g|² + δ²) with δ = delta per pixel: smooth where the cell is uniform (there ε_h = ε_a, so P does not matter). JAX.
+        """
+        nx, ny, nyN = self.nx, self.ny, self.nyN
+        if self.y_wall == "pmc":
+            raise NotImplementedError("tensor smoothing with a magnetic y wall")
+        eps = self.eps_bg + fine_half * (self.eps_slab - self.eps_bg)
+        h = m // 2
+        px, py = self.dx / m, self.dy / m
+        # the fill gradient by central differences; edge padding is the mirror at x = 0 (the half raster starts at the wall) and the far sides lie in the absorbers
+        fp = jnp.pad(fine_half, 1, mode="edge")
+        gx = (fp[2:, 1:-1] - fp[:-2, 1:-1]) / (2 * px)
+        gy = (fp[1:-1, 2:] - fp[1:-1, :-2]) / (2 * py)
+        d2 = (delta / min(px, py)) ** 2
+
+        def tensor(blk):
+            ea, eh = blk(eps).mean(axis=(1, 3)), 1 / blk(1 / eps).mean(axis=(1, 3))
+            ga, gb = blk(gx).mean(axis=(1, 3)), blk(gy).mean(axis=(1, 3))
+            s = (ea - eh) / (ga**2 + gb**2 + d2)
+            return ea - s * ga**2, ea - s * gb**2, -s * ga * gb
+
+        exx, _, oxy_x = tensor(lambda a: a[:, h:-h].reshape(nx, m, nyN, m))
+        _, eyy, oxy_y = tensor(lambda a: a[h:-h, :].reshape(nx - 1, m, ny, m))
+        ez = eps[h:-h, h:-h].reshape(nx - 1, m, nyN, m).mean(axis=(1, 3))
+        return exx, eyy, ez, oxy_x, oxy_y
+
+    def _offdiag_pattern(self):
+        """The x-edge/y-edge pairs that ε_xy couples in the slab: each E_x sees the four E_y around it and each E_y the four E_x. W_ab = cx_ab ε_xy(a) + cy_ab ε_xy(b), the symmetrised energy
+        ½ Σ_x-edges V ε_xy E_x Ē_y + ½ Σ_y-edges V ε_xy E_y Ē_x with Ē the mean of the four neighbours; e = E × (edge length). Cached: (rows, cols (global), ia (x map index), ib (y map index), cx, cy)."""
+        if getattr(self, "_off", None) is not None:
+            return self._off
+        nx, ny, nyN, nz, ns = self.nx, self.ny, self.nyN, self.nz, self.zg.n_slab
+        i, jn, k = np.meshgrid(np.arange(nx), np.arange(nyN), np.arange(ns), indexing="ij")
+        node_j = jn + 1  # y_wall None or "pec": the nodes are 1 … ny − 1
+        rows, cols, ia, ib, cx, cy = [], [], [], [], [], []
+        for di in (0, 1):
+            xi = i + di - 1  # stored index of x-node i + di (interior nodes 1 … nx − 1)
+            for dj in (0, 1):
+                js = node_j - 1 + dj
+                ok = (xi >= 0) & (xi <= nx - 2) & (js >= 0) & (js <= ny - 1)
+                ii, jj, kk, xx, ss = i[ok], jn[ok], k[ok], xi[ok], js[ok]
+                rows.append(np.ravel_multi_index((ii, jj, kk), self.shape_x))
+                cols.append(self.n_x + np.ravel_multi_index((xx, ss, kk), self.shape_y))
+                ia.append(np.ravel_multi_index((ii, jj), (nx, nyN)))
+                ib.append(np.ravel_multi_index((xx, ss), (nx - 1, ny)))
+                cx.append(0.125 * self.lzN[kk] * self.lyN[jj] / self.lyS[ss])
+                cy.append(0.125 * self.lzN[kk] * self.lxN[xx] / self.lxS[ii])
+        rows, cols, ia, ib, cx, cy = (np.concatenate(v) for v in (rows, cols, ia, ib, cx, cy))
+        # positions of the pairs in the upper triangle's data (the pattern of CᵀRC already holds them: E_x and its four E_y share a z face)
+        U = self.upper
+        urow = np.repeat(np.arange(self.n, dtype=np.int64), np.diff(U.indptr))
+        ukey = urow * self.n + U.indices
+        key = rows.astype(np.int64) * self.n + cols
+        pos = np.searchsorted(ukey, key)
+        if not np.all(ukey[np.minimum(pos, len(ukey) - 1)] == key):
+            raise RuntimeError("an ε_xy pair is missing from the matrix pattern")
+        self._off = (rows, cols, ia, ib, cx, cy, pos)
+        return self._off
+
     def _face_weights(self):
         """w_in, w_out of the z segment that crosses the slab's face: 1/ε_z = w_in/ε + w_out/ε_bg."""
         k = self.zg.n_slab - 1
@@ -259,8 +322,15 @@ class SlabFDFD:
         tot = 0.5 * (dz[k] + dz[k + 1])
         return k, 0.5 * dz[k] / tot, 0.5 * dz[k + 1] / tot
 
-    def set_eps(self, ex: np.ndarray, ey: np.ndarray, ez: np.ndarray) -> None:
-        """ε per edge from the slab's maps: uniform in z in the slab, background above, the harmonic mean on the face segment."""
+    def set_eps(self, ex: np.ndarray, ey: np.ndarray, ez: np.ndarray, oxy=None) -> None:
+        """ε per edge from the slab's maps: uniform in z in the slab, background above, the harmonic mean on the face segment. oxy: (ε_xy at the x-edges, at the y-edges) of `eps_maps_tensor`, the off-diagonal W."""
+        if oxy is None:
+            self.Woff, self.w_off = None, None
+        else:
+            rows, cols, ia, ib, cx, cy, _ = self._offdiag_pattern()
+            self.w_off = cx * np.asarray(oxy[0]).ravel()[ia] + cy * np.asarray(oxy[1]).ravel()[ib]
+            B = sp.csr_matrix((self.w_off, (rows, cols)), shape=(self.n, self.n))
+            self.Woff = (B + B.T).tocsr()
         ns = self.zg.n_slab
         ex3, ey3, ez3 = np.full(self.shape_x, self.eps_bg, float), np.full(self.shape_y, self.eps_bg, float), np.full(self.shape_z, self.eps_bg, float)
         ex3[:, :, :ns] = np.asarray(ex)[:, :, None]
@@ -273,8 +343,13 @@ class SlabFDFD:
 
     def factor(self) -> dict:
         t0 = time.perf_counter()
-        data = self.upper.data.copy()
+        if not hasattr(self, "_U0"):
+            self._U0 = self.upper.data.copy()  # CᵀRC's upper triangle, before any ε
+        data = self._U0.copy()
         data[self.diag_pos] = self.A0_diag - self.k2 * self.mass * self.eps_vec
+        if getattr(self, "Woff", None) is not None:
+            pos = self._off[6]
+            data[pos] = self._U0[pos] - self.k2 * self.w_off
         if not self._analysed:
             self.upper.data = data
             self.lu.analyse(self.upper)
@@ -287,9 +362,14 @@ class SlabFDFD:
     def solve(self, b: np.ndarray) -> np.ndarray:
         return self.lu.solve(b)
 
+    def W(self, x: np.ndarray) -> np.ndarray:
+        """W x: mass ε, with the off-diagonal ε_xy block when set."""
+        w = self.mass * self.eps_vec * x
+        return w if getattr(self, "Woff", None) is None else w + self.Woff @ x
+
     def apply(self, x: np.ndarray) -> np.ndarray:
         """A x, without the factorisation."""
-        return self.C.T @ (self.R * (self.C @ x)) - self.k2 * self.mass * self.eps_vec * x
+        return self.C.T @ (self.R * (self.C @ x)) - self.k2 * self.W(x)
 
     def residual(self, x: np.ndarray, b: np.ndarray) -> float:
         return float(np.linalg.norm(self.apply(x) - b) / np.linalg.norm(b))
@@ -299,8 +379,7 @@ class SlabFDFD:
 
     def modes(self, f_thz: float, n: int = 4, tol: float = 1e-7) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """n modes of the absorbing structure nearest the factorised k²: (f THz, Q, vectors), by shift-invert on the current factorisation; f_thz is unused beyond labelling, the shift is the factorised k²."""
-        W = self.mass * self.eps_vec
-        op = spla.LinearOperator((self.n, self.n), matvec=lambda v: self.lu.solve(W * v), dtype=complex)
+        op = spla.LinearOperator((self.n, self.n), matvec=lambda v: self.lu.solve(self.W(v)), dtype=complex)
         mu, X = spla.eigs(op, k=n, which="LM", tol=tol)
         k = np.sqrt(self.k2 + 1 / mu)
         k = np.where(k.real < 0, -k, k)
@@ -312,7 +391,7 @@ class SlabFDFD:
     def eig_residual(self, lam: complex, x: np.ndarray) -> float:
         """‖(K − λW) x‖ / ‖K x‖, K = CᵀRC, W = mass ε: how far (λ, x) is from an eigenpair of the factorised structure."""
         Kx = self.C.T @ (self.R * (self.C @ x))
-        return float(np.linalg.norm(Kx - lam * self.mass * self.eps_vec * x) / np.linalg.norm(Kx))
+        return float(np.linalg.norm(Kx - lam * self.W(x)) / np.linalg.norm(Kx))
 
     def eig_adjoint(self, lam: complex, x: np.ndarray, c: np.ndarray, rtol: float = 1e-10, maxiter: int = 300) -> tuple[np.ndarray, dict]:
         """
@@ -323,14 +402,14 @@ class SlabFDFD:
         cᵀx = 0. One LU solve and one curl product per iteration. Returns y (projected once more) and dict(iters, time, res = ‖B y − c‖/‖c‖, orth = |cᵀx|/(‖c‖‖x‖)).
         """
         t0 = time.perf_counter()
-        Wx = self.mass * self.eps_vec * x
+        Wx = self.W(x)
         n = x @ Wx
 
         def proj(v):
             return v - x * ((Wx @ v) / n)
 
         def B(v):
-            return self.C.T @ (self.R * (self.C @ v)) - lam * self.mass * self.eps_vec * v
+            return self.C.T @ (self.R * (self.C @ v)) - lam * self.W(v)
 
         op = spla.LinearOperator((self.n, self.n), matvec=lambda v: proj(self.lu.solve(B(v))), dtype=complex)
         rhs = proj(self.lu.solve(c))
@@ -539,6 +618,46 @@ class SlabFDFD:
             Dx, Dy, Dz = (jnp.concatenate([s * D[:, ::-1], D], axis=1) for s, D in ((p, Dx), (-p, Dy), (p, Dz)))
         return jnp.stack([Dx, Dy, Dz])
 
+    def lift_E(self, x, ex, ey, ez, tab: dict):
+        """
+        E (3, 2 nx, ny, nz_v) on the voxel columns, the counterpart of `lift` for coupling_adjoint.field_functional(..., e_is_E=True), which rebuilds D with each voxel's own
+        Kottke tensor. Each component is averaged to the cell centres as E, being continuous along the walls it crosses there (E_x across y-normal walls, E_y across
+        x-normal ones, E_z across all in-plane walls); averaging D instead puts a Si edge's D into an air voxel at a wall on the voxel boundary, and that voxel's ε⁻¹
+        then makes E there up to ε_Si times too large. In z, E_x and E_y are interpolated, D_z interpolated and divided by the voxel's harmonic ε (its slab share g).
+        ex, ey are unused (kept for `lift`'s signature). JAX, linear in x.
+        """
+        nx, ny, nz = self.nx, self.ny, self.nz
+        Ex = x[: self.n_x].reshape(self.shape_x) / jnp.asarray(self.lxS)[:, None, None]
+        Ey = x[self.n_x : self.n_x + self.n_y].reshape(self.shape_y) / jnp.asarray(self.lyS)[None, :, None]
+        Ez = x[self.n_x + self.n_y :].reshape(self.shape_z) / jnp.asarray(self.lzS)[None, None, :]
+        k0, k1, t, g = tab["k0"], tab["k1"], tab["t"], tab["g"]
+        eb = self.eps_bg
+        Fx = (1 - t) * Ex[:, :, k0] + t * Ex[:, :, k1]
+        Fy = (1 - t) * Ey[:, :, k0] + t * Ey[:, :, k1]
+        ns = self.zg.n_slab
+        kf, wi, wo = self._face_weights()
+        layers = [ez] * (ns - 1) + [1 / (wi / ez + wo / eb)] + [jnp.full_like(ez, eb)] * (nz - 1 - ns)
+        D = jnp.stack(layers, axis=2) * Ez
+        D = jnp.concatenate([jnp.zeros_like(D[:, :, :1]), D], axis=2)
+        m0, m1, u = tab["m0"], tab["m1"], tab["u"]
+        Fz = ((1 - u) * D[:, :, m0] + u * D[:, :, m1]) * tab["sign"] * (g / ez[:, :, None] + (1 - g) / eb)
+        if self.y_wall == "pmc":
+            pad_y = lambda a: jnp.concatenate([a, jnp.zeros_like(a[:, :1])], axis=1)  # noqa: E731
+        else:
+            pad_y = lambda a: jnp.concatenate([jnp.zeros_like(a[:, :1]), a, jnp.zeros_like(a[:, :1])], axis=1)  # noqa: E731
+        pad_x = lambda a: jnp.concatenate([jnp.zeros_like(a[:1]), a, jnp.zeros_like(a[:1])], axis=0)  # noqa: E731
+        Fx = pad_y(Fx)
+        Fx = 0.5 * (Fx[:, :-1] + Fx[:, 1:])
+        Fy = pad_x(Fy)
+        Fy = 0.5 * (Fy[:-1] + Fy[1:])
+        Fz = pad_y(pad_x(Fz))
+        Fz = 0.25 * (Fz[:-1, :-1] + Fz[1:, :-1] + Fz[:-1, 1:] + Fz[1:, 1:])
+        Fx, Fy, Fz = jnp.concatenate([Fx[::-1], Fx], axis=0), jnp.concatenate([-Fy[::-1], Fy], axis=0), jnp.concatenate([-Fz[::-1], Fz], axis=0)
+        if self.y_wall is not None:
+            p = 1.0 if self.y_wall == "pmc" else -1.0
+            Fx, Fy, Fz = (jnp.concatenate([s * F[:, ::-1], F], axis=1) for s, F in ((p, Fx), (-p, Fy), (p, Fz)))
+        return jnp.stack([Fx, Fy, Fz])
+
     # --- energy and derivatives with respect to ε -------------------------------------------------
 
     def energy_masks(self, mask_cells: np.ndarray):
@@ -567,6 +686,15 @@ class SlabFDFD:
         d = (self.eps_z[:, :, k] ** 2) * wi / ez2d**2
         gz = gz + np.real(self.k2 * (self.mass_z[:, :, k] * yz[:, :, k] * xz[:, :, k])) * d
         return gx, gy, gz
+
+    def oxy_bilinear(self, y: np.ndarray, x: np.ndarray):
+        """∂/∂(ε_xy maps) of Re(k² yᵀ dW_off x), the off-diagonal companion of `eps2d_bilinear` for `eps_maps_tensor`'s oxy: (g at the x-edges (nx, nyN), g at the y-edges (nx−1, ny)).
+        W_off = B + Bᵀ with B's pair p = cx_p ε_xy^x[ia_p] + cy_p ε_xy^y[ib_p], so yᵀ dW_off x = Σ_p dw_p (y_r x_c + y_c x_r)."""
+        rows, cols, ia, ib, cx, cy, _ = self._offdiag_pattern()
+        s = self.k2 * (y[rows] * x[cols] + y[cols] * x[rows])  # cx, cy carry the complex PML stretch: Re after the product
+        gx = np.bincount(ia, np.real(cx * s), minlength=self.nx * self.nyN).reshape(self.nx, self.nyN)
+        gy = np.bincount(ib, np.real(cy * s), minlength=(self.nx - 1) * self.ny).reshape(self.nx - 1, self.ny)
+        return gx, gy
 
 
 __all__ = ["ComplexSymmetricLU", "SlabFDFD", "ZGrid"]

@@ -185,7 +185,20 @@ _optics_vg = jax.jit(jax.value_and_grad(_optics_functional, argnums=(0, 1, 2, 3,
 
 def _optics_field(er, ei, f, dF, S, p, g, dg, rb, dz, eta, es, eb, omega):
     """`_optics_functional` for a field e ∝ D given on the voxels, of any normalisation, at a fixed ω (rad/s): for fields from another solver."""
-    e = er + 1j * ei
+    return _optics_field_body(er + 1j * ei, f, dF, S, p, g, dg, rb, dz, eta, es, eb, omega)
+
+
+def _optics_field_E(er, ei, f, dF, S, p, g, dg, rb, dz, eta, es, eb, omega):
+    """`_optics_field` for a field ∝ E on the voxels: D = ε_vox E with each voxel's Kottke tensor, the inverse of _eps_tensor's w = (I + c n nᵀ)/⟨ε⟩, c = ⟨ε⟩·aniso
+    (Sherman–Morrison: ε_vox = ⟨ε⟩(I − c n nᵀ/(1 + c|n|²))). So E = w D is the given E exactly, and D's dependence on the fill reaches ∂L/∂f."""
+    E = er + 1j * ei
+    _, eps, _, nrm, _, aniso = _eps_tensor(f, g, dg, rb, eta, es, eb)
+    c = eps * aniso
+    D = eps * (E - (c / (1 + c * (nrm**2).sum(axis=0))) * nrm * (nrm * E).sum(axis=0))
+    return _optics_field_body(D, f, dF, S, p, g, dg, rb, dz, eta, es, eb, omega)
+
+
+def _optics_field_body(e, f, dF, S, p, g, dg, rb, dz, eta, es, eb, omega):
     F, eps, w, nrm, norm, aniso = _eps_tensor(f, g, dg, rb, eta, es, eb)
     n1, n2, nz = F.shape
     D = _apply(w, e)
@@ -215,6 +228,7 @@ def _optics_field(er, ei, f, dF, S, p, g, dg, rb, dz, eta, es, eb, omega):
 
 
 _optics_field_vg = jax.jit(jax.value_and_grad(_optics_field, argnums=(0, 1, 2, 3, 4), has_aux=True))
+_optics_field_E_vg = jax.jit(jax.value_and_grad(_optics_field_E, argnums=(0, 1, 2, 3, 4), has_aux=True))
 
 
 def _theta_bilinear(f, ew, ex, g, dg, rb, eta, es, eb):
@@ -457,13 +471,16 @@ def optomech_functional(
     return out
 
 
-def field_functional(cell, e: np.ndarray, omega: float, mode, fine_fraction: np.ndarray, mech_fraction: np.ndarray, p: np.ndarray = SI_P, strain_supersample: int | None = None, to_mode=None, solid_side: bool = False) -> dict:
+def field_functional(cell, e: np.ndarray, omega: float, mode, fine_fraction: np.ndarray, mech_fraction: np.ndarray, p: np.ndarray = SI_P, strain_supersample: int | None = None, to_mode=None, solid_side: bool = False,
+                     e_is_E: bool = False) -> dict:
     """
     `optomech_functional` for an optical field that comes from another solver: e ∝ D (3, N1, N2, Nz) on the voxels of `cell`, any normalisation, ω (rad/s) given. L as there, and
       ge: ∂L/∂e as ∂/∂Re e + i ∂/∂Im e, so dL = Re(geᴴ de); d_opt: ∂L/∂f_o at fixed e; gcoef, gfine, gfm as there.
     Whatever solver made e applies its own adjoint to ge.
     solid_side: the moving boundary's in-plane gradient ∇f taken as 2f∇f, the same jump across a step from 0 to 1 but on its Si side. The central difference puts half of a sharp step on the
     void pixel, and so on the nodes of an almost empty element there; a driven response F/K then grows as 1/f on those nodes (see the module's caveats).
+    e_is_E: e ∝ E (optics_fdfd.FDFDSolver.lift_E) instead of D; D is then built with each voxel's own tensor inside, so it is consistent with the voxel's ε⁻¹ at walls, and ge is
+    ∂L/∂E. Against 3D COMSOL (2026-12-07) this halves the bridge-mode g0 error and brings PE within 1–3 % on the strong modes, at the same 18.6 nm grid.
     """
     n1, n2, nz = cell.eps.shape
     nn1, nn2, dpn = mode.coef.shape
@@ -474,7 +491,7 @@ def field_functional(cell, e: np.ndarray, omega: float, mode, fine_fraction: np.
     coef_j, fine_j, fm_j = jnp.asarray(coef), jnp.asarray(fine_fraction, dtype=float), jnp.asarray(mech_fraction, dtype=float)
     dF, S = _mech_fields(coef_j, fine_j, fm_j, tab, n1, n2, nz, ms)
     oi = _optical_inputs(SimpleNamespace(cell=cell, shape=(n1, n2, nz)))
-    (L, (rel_mb, rel_pe)), (ger, gei, gf, gdF, gS) = _optics_field_vg(
+    (L, (rel_mb, rel_pe)), (ger, gei, gf, gdF, gS) = (_optics_field_E_vg if e_is_E else _optics_field_vg)(
         jnp.asarray(e.real), jnp.asarray(e.imag), oi["f"], dF, S, jnp.asarray(p, dtype=float), oi["g"], oi["dg"], oi["rb"], oi["dz"], oi["eta"], oi["es"], oi["eb"], omega
     )
     gcoef, gfine, gfm = _mech_fields_vjp(coef_j, fine_j, fm_j, tab, gdF, gS, n1, n2, nz, ms)
